@@ -1,0 +1,4 @@
+dataset,train_rows,test_rows,n_features,n_binary_features,n_integer_features,n_continuous_features,n_other_features,target_col,task_type,n_classes,label_entropy_bits,imbalance_ratio,rows_with_any_missing_frac,max_missing_features_in_row,sentinel_rule,sentinel_count,avg_abs_corr,max_abs_corr,num_pairs_abs_corr_gt_0_9,avg_feature_std,median_feature_std
+CoverType,58101,3500,54,44,10,0,0,Cover_Type,multiclass,7,1.735756051561516,109.06563706563706,0.0,0,none,0,0.04314884907379729,0.795465455727284,0,67.46304417473745,0.14830497485392008
+HELOC,9413,1046,23,0,23,0,0,RiskPerformance,binary,2,0.9984447242091057,1.0973707664884136,0.7641559545309679,23,value < 0 treated as missing,23795,0.1466080596292669,0.9921460535928824,1,14.323915418162814,9.865891794781952
+HIGGS,175000,75000,30,0,1,30,0,Label,binary,2,0.9263740249968752,1.927106680493761,0.72712,11,value == -999.0 treated as missing,1105538,0.12542169931526684,0.9666479842767078,2,38.5397875466285,2.8060205799320976

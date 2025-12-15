@@ -1,0 +1,483 @@
+import os
+import time
+import json
+import numpy as np
+import pandas as pd
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    f1_score,
+    roc_auc_score,
+    confusion_matrix,
+)
+
+# Utilities
+
+def set_seed(seed=10):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+def make_ids(start_id, n_rows):
+    return np.arange(start_id, start_id + n_rows, dtype=np.int64)
+
+def train_val_split(X, y, val_frac=0.1, seed=10, stratify=True):
+    rng = np.random.default_rng(seed)
+    idx = np.arange(len(y))
+
+    if not stratify:
+        rng.shuffle(idx)
+        k = int((1 - val_frac) * len(y))
+        tr, va = idx[:k], idx[k:]
+        return (X[tr], y[tr]), (X[va], y[va])
+
+    classes, _ = np.unique(y, return_counts=True)
+    tr_idx, va_idx = [], []
+    for c in classes:
+        c_idx = idx[y == c]
+        rng.shuffle(c_idx)
+        k = int((1 - val_frac) * len(c_idx))
+        if k == 0 and len(c_idx) > 1:
+            k = 1
+        tr_idx.append(c_idx[:k])
+        va_idx.append(c_idx[k:])
+    tr = np.concatenate(tr_idx)
+    va = np.concatenate(va_idx)
+    rng.shuffle(tr); rng.shuffle(va)
+    return (X[tr], y[tr]), (X[va], y[va])
+
+# Model
+class UnifiedMLP(nn.Module):
+    def __init__(self, d_cov, d_hel, d_hig, d_model=128, hidden=256, depth=3, dropout=0.1):
+        super().__init__()
+        self.adapter = nn.ModuleDict({
+            "covtype": nn.Sequential(nn.Linear(d_cov, d_model)),
+            "heloc":   nn.Sequential(nn.Linear(d_hel, d_model)),
+            "higgs":   nn.Sequential(nn.Linear(d_hig, d_model)),
+        })
+
+        layers = []
+        in_dim = d_model
+        for _ in range(depth):
+            layers += [
+                nn.Linear(in_dim, hidden),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+            ]
+            in_dim = hidden
+        self.trunk = nn.Sequential(*layers)
+
+        self.head = nn.ModuleDict({
+            "covtype": nn.Linear(hidden, 7),
+            "heloc":   nn.Linear(hidden, 1),
+            "higgs":   nn.Linear(hidden, 1),
+        })
+
+    def forward(self, x, dataset_name: str):
+        z = self.adapter[dataset_name](x)
+        h = self.trunk(z)
+        return self.head[dataset_name](h)
+
+# Metrics
+
+@torch.no_grad()
+def collect_logits_and_targets(model, loader, dataset_name, device):
+    model.eval()
+    all_logits = []
+    all_targets = []
+    for xb, yb in loader:
+        xb = xb.to(device)
+        logits = model(xb, dataset_name)
+        all_logits.append(logits.detach().cpu())
+        all_targets.append(yb.detach().cpu())
+    logits = torch.cat(all_logits, dim=0)
+    targets = torch.cat(all_targets, dim=0)
+    return logits, targets
+
+def metrics_multiclass(logits_cpu, y_cpu, n_classes=7):
+    y_true = y_cpu.numpy().astype(int)
+    y_pred = torch.argmax(logits_cpu, dim=1).numpy().astype(int)
+
+    acc = accuracy_score(y_true, y_pred)
+    bal_acc = balanced_accuracy_score(y_true, y_pred)
+    macro_f1 = f1_score(y_true, y_pred, average="macro")
+
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(n_classes)))
+    return {
+        "acc": float(acc),
+        "balanced_acc": float(bal_acc),
+        "macro_f1": float(macro_f1),
+    }, cm
+
+def metrics_binary(logits_cpu, y_cpu):
+    y_true = y_cpu.numpy().astype(int).reshape(-1)
+    logits = logits_cpu.view(-1).numpy()
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    y_pred = (probs >= 0.5).astype(int)
+
+    acc = accuracy_score(y_true, y_pred)
+    bal_acc = balanced_accuracy_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred)
+
+    auc = None
+    if len(np.unique(y_true)) == 2:
+        auc = roc_auc_score(y_true, probs)
+
+    return {
+        "acc": float(acc),
+        "balanced_acc": float(bal_acc),
+        "f1": float(f1),
+        "auc": None if auc is None else float(auc),
+    }
+
+# Training
+
+def run_one_seed(seed=10):
+    set_seed(seed)
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    project_root = os.path.abspath(os.path.join(script_dir, ".."))
+    pre_dir = os.path.join(project_root, "preprocessed_unified")
+
+    out_root = os.path.join(project_root, "submissions_unified_mlp")
+    out_dir = os.path.join(out_root, f"seed_{seed}")
+    os.makedirs(out_dir, exist_ok=True)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print("Device:", device)
+    if device == "cuda":
+        print("GPU:", torch.cuda.get_device_name(0))
+
+    cov = np.load(os.path.join(pre_dir, "covtype_preprocessed.npz"), allow_pickle=True)
+    hel = np.load(os.path.join(pre_dir, "heloc_preprocessed.npz"), allow_pickle=True)
+    hig = np.load(os.path.join(pre_dir, "higgs_preprocessed.npz"), allow_pickle=True)
+
+    X_cov_train, y_cov_train, X_cov_test = cov["X_train"], cov["y_train"], cov["X_test"]
+    X_hel_train, y_hel_train, X_hel_test = hel["X_train"], hel["y_train"], hel["X_test"]
+    X_hig_train, y_hig_train, X_hig_test = hig["X_train"], hig["y_train"], hig["X_test"]
+
+    X_cov_train = X_cov_train.astype(np.float32); X_cov_test = X_cov_test.astype(np.float32)
+    X_hel_train = X_hel_train.astype(np.float32); X_hel_test = X_hel_test.astype(np.float32)
+    X_hig_train = X_hig_train.astype(np.float32); X_hig_test = X_hig_test.astype(np.float32)
+
+    y_cov_train = y_cov_train.astype(np.int64)
+    y_hel_train = y_hel_train.astype(np.int64)
+    y_hig_train = y_hig_train.astype(np.int64)
+
+    (X_cov_tr, y_cov_tr), (X_cov_va, y_cov_va) = train_val_split(X_cov_train, y_cov_train, val_frac=0.1, seed=seed, stratify=True)
+    (X_hel_tr, y_hel_tr), (X_hel_va, y_hel_va) = train_val_split(X_hel_train, y_hel_train, val_frac=0.1, seed=seed, stratify=True)
+    (X_hig_tr, y_hig_tr), (X_hig_va, y_hig_va) = train_val_split(X_hig_train, y_hig_train, val_frac=0.1, seed=seed, stratify=True)
+
+    batch_cov, batch_hel, batch_hig = 512, 512, 2048
+
+    cov_tr_loader = DataLoader(TensorDataset(torch.from_numpy(X_cov_tr), torch.from_numpy(y_cov_tr)),
+                               batch_size=batch_cov, shuffle=True, drop_last=False)
+    hel_tr_loader = DataLoader(TensorDataset(torch.from_numpy(X_hel_tr), torch.from_numpy(y_hel_tr)),
+                               batch_size=batch_hel, shuffle=True, drop_last=False)
+    hig_tr_loader = DataLoader(TensorDataset(torch.from_numpy(X_hig_tr), torch.from_numpy(y_hig_tr)),
+                               batch_size=batch_hig, shuffle=True, drop_last=False)
+
+    cov_va_loader = DataLoader(TensorDataset(torch.from_numpy(X_cov_va), torch.from_numpy(y_cov_va)),
+                               batch_size=4096, shuffle=False)
+    hel_va_loader = DataLoader(TensorDataset(torch.from_numpy(X_hel_va), torch.from_numpy(y_hel_va)),
+                               batch_size=4096, shuffle=False)
+    hig_va_loader = DataLoader(TensorDataset(torch.from_numpy(X_hig_va), torch.from_numpy(y_hig_va)),
+                               batch_size=8192, shuffle=False)
+
+    model = UnifiedMLP(
+        d_cov=X_cov_train.shape[1],
+        d_hel=X_hel_train.shape[1],
+        d_hig=X_hig_train.shape[1],
+        d_model=128,
+        hidden=256,
+        depth=3,
+        dropout=0.1
+    ).to(device)
+
+    class_counts = np.bincount(y_cov_tr, minlength=7).astype(np.float64)
+    class_weights = class_counts.sum() / (7.0 * np.maximum(class_counts, 1.0))
+    loss_cov = nn.CrossEntropyLoss(weight=torch.tensor(class_weights, dtype=torch.float32, device=device))
+    loss_bin = nn.BCEWithLogitsLoss()
+
+    base_lr = 2e-3
+    optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr, weight_decay=1e-4)
+    epochs = 12
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.85)
+
+    higgs_every = 2
+    higgs_loss_scale = 0.5
+    steps_per_epoch = len(hig_tr_loader)
+
+    print("CoverType class counts:", class_counts.astype(int).tolist())
+    print("CoverType class weights:", [round(w, 3) for w in class_weights.tolist()])
+    print(f"Training: epochs={epochs}, steps_per_epoch={steps_per_epoch}, higgs_every={higgs_every}, higgs_loss_scale={higgs_loss_scale}")
+    print(f"LR schedule: StepLR gamma={scheduler.gamma} once per epoch")
+    print(f"Outputs -> {out_dir}")
+
+    cov_iter = iter(cov_tr_loader)
+    hel_iter = iter(hel_tr_loader)
+    hig_iter = iter(hig_tr_loader)
+
+    def next_batch(loader, it):
+        try:
+            return next(it), it
+        except StopIteration:
+            it = iter(loader)
+            return next(it), it
+
+    history = []
+    t_start = time.time()
+    update_step = 0
+
+    best_row = None
+    best_epoch = None
+    best_score = -1e9
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        running = {"cov": 0.0, "hel": 0.0, "hig": 0.0}
+        counts = {"cov": 0, "hel": 0, "hig": 0}
+
+        for s in range(steps_per_epoch):
+            # CoverType
+            (xb, yb), cov_iter = next_batch(cov_tr_loader, cov_iter)
+            xb = xb.to(device); yb = yb.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(xb, "covtype")
+            L = loss_cov(logits, yb)
+            L.backward()
+            optimizer.step()
+            running["cov"] += float(L.item()); counts["cov"] += 1
+            update_step += 1
+
+            # HELOC
+            (xb, yb), hel_iter = next_batch(hel_tr_loader, hel_iter)
+            xb = xb.to(device); yb = yb.to(device).float()
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(xb, "heloc").view(-1)
+            L = loss_bin(logits, yb)
+            L.backward()
+            optimizer.step()
+            running["hel"] += float(L.item()); counts["hel"] += 1
+            update_step += 1
+
+            # HIGGS
+            if (s % higgs_every) == 0:
+                (xb, yb), hig_iter = next_batch(hig_tr_loader, hig_iter)
+                xb = xb.to(device); yb = yb.to(device).float()
+                optimizer.zero_grad(set_to_none=True)
+                logits = model(xb, "higgs").view(-1)
+                L = higgs_loss_scale * loss_bin(logits, yb)
+                L.backward()
+                optimizer.step()
+                running["hig"] += float(L.item()); counts["hig"] += 1
+                update_step += 1
+
+            if update_step % 300 == 0:
+                elapsed = time.time() - t_start
+                lr_now = optimizer.param_groups[0]["lr"]
+                print(
+                    f"epoch {epoch} upd {update_step} | "
+                    f"loss cov {running['cov']/max(counts['cov'],1):.3f} "
+                    f"hel {running['hel']/max(counts['hel'],1):.3f} "
+                    f"hig {running['hig']/max(counts['hig'],1):.3f} | "
+                    f"lr {lr_now:.2e} | elapsed {elapsed:.1f}s"
+                )
+
+        scheduler.step()
+
+        # Validation metrics
+        cov_logits, cov_y = collect_logits_and_targets(model, cov_va_loader, "covtype", device)
+        hel_logits, hel_y = collect_logits_and_targets(model, hel_va_loader, "heloc", device)
+        hig_logits, hig_y = collect_logits_and_targets(model, hig_va_loader, "higgs", device)
+
+        cov_metrics, cov_cm = metrics_multiclass(cov_logits, cov_y, n_classes=7)
+        hel_metrics = metrics_binary(hel_logits, hel_y)
+        hig_metrics = metrics_binary(hig_logits, hig_y)
+
+        avg_bal_acc = float(np.mean([cov_metrics["balanced_acc"], hel_metrics["balanced_acc"], hig_metrics["balanced_acc"]]))
+
+        row = {
+            "seed": int(seed),
+            "epoch": int(epoch),
+            "lr": float(optimizer.param_groups[0]["lr"]),
+            "cov_acc": cov_metrics["acc"],
+            "cov_bal_acc": cov_metrics["balanced_acc"],
+            "cov_macro_f1": cov_metrics["macro_f1"],
+            "hel_acc": hel_metrics["acc"],
+            "hel_bal_acc": hel_metrics["balanced_acc"],
+            "hel_f1": hel_metrics["f1"],
+            "hel_auc": hel_metrics["auc"],
+            "hig_acc": hig_metrics["acc"],
+            "hig_bal_acc": hig_metrics["balanced_acc"],
+            "hig_f1": hig_metrics["f1"],
+            "hig_auc": hig_metrics["auc"],
+            "avg_bal_acc": avg_bal_acc,
+        }
+        history.append(row)
+
+        # track best epoch
+        if avg_bal_acc > best_score:
+            best_score = avg_bal_acc
+            best_epoch = epoch
+            best_row = dict(row)
+
+        hel_auc_str = "NA" if hel_metrics["auc"] is None else f"{hel_metrics['auc']:.4f}"
+        hig_auc_str = "NA" if hig_metrics["auc"] is None else f"{hig_metrics['auc']:.4f}"
+
+        print(
+            f"✅ epoch {epoch} VAL | "
+            f"cov bal_acc {cov_metrics['balanced_acc']:.4f} macroF1 {cov_metrics['macro_f1']:.4f} | "
+            f"hel AUC {hel_auc_str} | "
+            f"hig AUC {hig_auc_str} | "
+            f"avg_bal_acc {avg_bal_acc:.4f}"
+        )
+
+        # Save confusion matrix
+        if epoch == epochs:
+            cm_path = os.path.join(out_dir, f"covtype_confusion_seed{seed}.csv")
+            pd.DataFrame(cov_cm).to_csv(cm_path, index=False)
+
+    # Save history and summaries
+    hist_path = os.path.join(out_dir, f"metrics_history_seed{seed}.csv")
+    pd.DataFrame(history).to_csv(hist_path, index=False)
+
+    last_summary = history[-1]
+    last_summary_path = os.path.join(out_dir, f"metrics_summary_seed{seed}.json")
+    with open(last_summary_path, "w", encoding="utf-8") as f:
+        json.dump(last_summary, f, indent=2)
+
+    best_summary_path = os.path.join(out_dir, f"metrics_best_seed{seed}.json")
+    with open(best_summary_path, "w", encoding="utf-8") as f:
+        json.dump({"best_epoch": best_epoch, **best_row}, f, indent=2)
+
+    print(f"\n📊 Saved metrics:\n - {hist_path}\n - {last_summary_path}\n - {best_summary_path}")
+
+    # Predict test
+    model.eval()
+    with torch.no_grad():
+        # CoverType
+        X = torch.from_numpy(X_cov_test).to(device)
+        logits = model(X, "covtype")
+        pred_cov = torch.argmax(logits, dim=1).cpu().numpy().astype(np.int64)
+        pred_cov_submit = pred_cov + 1
+
+        # HELOC
+        X = torch.from_numpy(X_hel_test).to(device)
+        logits = model(X, "heloc").view(-1)
+        pred_hel_submit = (torch.sigmoid(logits) > 0.5).long().cpu().numpy().astype(np.int64)
+
+        # HIGGS
+        preds = []
+        bs = 8192
+        for i in range(0, X_hig_test.shape[0], bs):
+            xb = torch.from_numpy(X_hig_test[i:i+bs]).to(device)
+            logits = model(xb, "higgs").view(-1)
+            pb = (torch.sigmoid(logits) > 0.5).long().cpu().numpy().astype(np.int64)
+            preds.append(pb)
+        pred_hig_submit = np.concatenate(preds, axis=0)
+
+    cov_ids = make_ids(1, len(pred_cov_submit))
+    hel_ids = make_ids(3501, len(pred_hel_submit))
+    hig_ids = make_ids(4547, len(pred_hig_submit))
+
+    cov_df = pd.DataFrame({"ID": cov_ids, "Prediction": pred_cov_submit})
+    hel_df = pd.DataFrame({"ID": hel_ids, "Prediction": pred_hel_submit})
+    hig_df = pd.DataFrame({"ID": hig_ids, "Prediction": pred_hig_submit})
+
+    combined = pd.concat([cov_df, hel_df, hig_df], axis=0, ignore_index=True)
+
+    cov_path = os.path.join(out_dir, "covtype_predictions.csv")
+    hel_path = os.path.join(out_dir, "heloc_predictions.csv")
+    hig_path = os.path.join(out_dir, "higgs_predictions.csv")
+    combined_path = os.path.join(out_dir, "combined_submission.csv")
+
+    cov_df.to_csv(cov_path, index=False)
+    hel_df.to_csv(hel_path, index=False)
+    hig_df.to_csv(hig_path, index=False)
+    combined.to_csv(combined_path, index=False)
+
+    print("\n✅ Saved submissions:")
+    print(" -", cov_path)
+    print(" -", hel_path)
+    print(" -", hig_path)
+    print(" -", combined_path)
+
+    # return info
+    return {
+        "seed": seed,
+        "last": last_summary,
+        "best": {"best_epoch": best_epoch, **best_row},
+        "out_root": out_root,
+    }
+
+# Stability aggregation across seeds
+
+def aggregate_across_seeds(results, out_root):
+
+    def to_df(key):
+        rows = []
+        for r in results:
+            row = dict(r[key])
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    df_last = to_df("last")
+    df_best = to_df("best")
+
+    # choose key metrics for stability reporting
+    metrics_cols = [
+        "cov_bal_acc", "cov_macro_f1",
+        "hel_auc", "hig_auc",
+        "avg_bal_acc",
+    ]
+
+    def summarize(df):
+        summary = {}
+        for col in metrics_cols:
+            x = df[col].dropna().astype(float).to_numpy()
+            if x.size == 0:
+                summary[col] = {"mean": None, "std": None}
+            else:
+                summary[col] = {"mean": float(np.mean(x)), "std": float(np.std(x, ddof=0))}
+        return summary
+
+    last_summary = summarize(df_last)
+    best_summary = summarize(df_best)
+
+    last_csv = os.path.join(out_root, "stability_summary_last.csv")
+    best_csv = os.path.join(out_root, "stability_summary_best.csv")
+    df_last.to_csv(last_csv, index=False)
+    df_best.to_csv(best_csv, index=False)
+
+    last_json = os.path.join(out_root, "stability_summary_last.json")
+    best_json = os.path.join(out_root, "stability_summary_best.json")
+    with open(last_json, "w", encoding="utf-8") as f:
+        json.dump(last_summary, f, indent=2)
+    with open(best_json, "w", encoding="utf-8") as f:
+        json.dump(best_summary, f, indent=2)
+
+    print("\n📌 Stability across seeds saved:")
+    print(" -", last_csv)
+    print(" -", best_csv)
+    print(" -", last_json)
+    print(" -", best_json)
+
+# Entry point
+
+if __name__ == "__main__":
+    seeds = [10, 43, 100]
+
+    results = []
+    out_root = None
+    for s in seeds:
+        r = run_one_seed(seed=s)
+        results.append(r)
+        out_root = r["out_root"]
+
+    aggregate_across_seeds(results, out_root=out_root)

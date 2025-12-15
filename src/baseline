@@ -1,0 +1,344 @@
+import os
+import time
+import json
+import threading
+import numpy as np
+import pandas as pd
+from tabpfn import TabPFNClassifier
+
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    f1_score,
+    roc_auc_score,
+    confusion_matrix,
+)
+
+
+def stratified_subsample(X, y, n, seed=10):
+    if n is None or n >= len(y):
+        return X, y
+
+    rng = np.random.default_rng(seed)
+    classes, counts = np.unique(y, return_counts=True)
+    proportions = counts / counts.sum()
+
+    n_per_class = np.floor(proportions * n).astype(int)
+    n_per_class = np.maximum(n_per_class, 1)
+
+    diff = n - n_per_class.sum()
+    if diff > 0:
+        order = np.argsort(-counts)
+        for i in range(diff):
+            n_per_class[order[i % len(order)]] += 1
+    elif diff < 0:
+        order = np.argsort(-n_per_class)
+        for i in range(-diff):
+            j = order[i % len(order)]
+            if n_per_class[j] > 1:
+                n_per_class[j] -= 1
+
+    idxs = []
+    for c, k in zip(classes, n_per_class):
+        c_idx = np.where(y == c)[0]
+        if k >= len(c_idx):
+            idxs.append(c_idx)
+        else:
+            idxs.append(rng.choice(c_idx, size=k, replace=False))
+
+    idx = np.concatenate(idxs)
+    rng.shuffle(idx)
+    return X[idx], y[idx]
+
+
+def train_val_split(X, y, val_frac=0.1, seed=10, stratify=True):
+    rng = np.random.default_rng(seed)
+    idx = np.arange(len(y))
+
+    if not stratify:
+        rng.shuffle(idx)
+        k = int((1 - val_frac) * len(y))
+        tr, va = idx[:k], idx[k:]
+        return (X[tr], y[tr]), (X[va], y[va])
+
+    classes, _ = np.unique(y, return_counts=True)
+    tr_idx, va_idx = [], []
+    for c in classes:
+        c_idx = idx[y == c]
+        rng.shuffle(c_idx)
+        k = int((1 - val_frac) * len(c_idx))
+        if k == 0 and len(c_idx) > 1:
+            k = 1
+        tr_idx.append(c_idx[:k])
+        va_idx.append(c_idx[k:])
+    tr = np.concatenate(tr_idx)
+    va = np.concatenate(va_idx)
+    rng.shuffle(tr); rng.shuffle(va)
+    return (X[tr], y[tr]), (X[va], y[va])
+
+
+def make_ids(start_id, n_rows):
+    return np.arange(start_id, start_id + n_rows, dtype=np.int64)
+
+
+def heartbeat(label, stop_event, interval=30):
+    start = time.time()
+    while not stop_event.is_set():
+        elapsed = int(time.time() - start)
+        print(f"   ⏳ {label}: running for {elapsed}s...")
+        stop_event.wait(interval)
+
+
+class TimedBlock:
+    def __init__(self, msg):
+        self.msg = msg
+        self.t0 = None
+
+    def __enter__(self):
+        self.t0 = time.time()
+        print(f"▶ {self.msg}")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        dt = time.time() - self.t0
+        if exc_type is None:
+            print(f"✔ Done: {self.msg} ({dt:.1f}s)")
+
+
+def predict_in_batches(model, X, batch_size=4096, label="predict"):
+    n = X.shape[0]
+    preds = np.empty(n, dtype=np.int64)
+    t0 = time.time()
+
+    for i in range(0, n, batch_size):
+        j = min(i + batch_size, n)
+        preds[i:j] = model.predict(X[i:j]).astype(np.int64)
+        elapsed = time.time() - t0
+        print(f"   ⏳ {label}: {j}/{n} ({100*j/n:.1f}%) elapsed {elapsed:.1f}s")
+
+    return preds
+
+
+def predict_proba_in_batches(model, X, batch_size=4096, label="predict_proba"):
+    n = X.shape[0]
+    probs_list = []
+    t0 = time.time()
+
+    for i in range(0, n, batch_size):
+        j = min(i + batch_size, n)
+        p = model.predict_proba(X[i:j])
+        probs_list.append(p)
+
+        elapsed = time.time() - t0
+        print(f"   ⏳ {label}: {j}/{n} ({100*j/n:.1f}%) elapsed {elapsed:.1f}s")
+
+    probs = np.concatenate(probs_list, axis=0)
+    return probs
+
+
+def fit_with_heartbeat(model, X, y, label):
+    t0 = time.time()
+    stop = threading.Event()
+    hb = threading.Thread(target=heartbeat, args=(label, stop), daemon=True)
+    hb.start()
+
+    model.fit(X, y)
+
+    stop.set()
+    hb.join(timeout=1.0)
+    print(f"✔ {label} fit done in {int(time.time() - t0)}s")
+
+
+def metrics_multiclass(y_true, y_pred, n_classes=7):
+    acc = accuracy_score(y_true, y_pred)
+    bal_acc = balanced_accuracy_score(y_true, y_pred)
+    macro_f1 = f1_score(y_true, y_pred, average="macro")
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(n_classes)))
+    return {
+        "acc": float(acc),
+        "balanced_acc": float(bal_acc),
+        "macro_f1": float(macro_f1),
+    }, cm
+
+
+def metrics_binary(y_true, y_pred, prob_pos=None):
+    acc = accuracy_score(y_true, y_pred)
+    bal_acc = balanced_accuracy_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred)
+
+    auc = None
+    if prob_pos is not None and len(np.unique(y_true)) == 2:
+        auc = roc_auc_score(y_true, prob_pos)
+
+    return {
+        "acc": float(acc),
+        "balanced_acc": float(bal_acc),
+        "f1": float(f1),
+        "auc": None if auc is None else float(auc),
+    }
+
+
+def main():
+    # Paths
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    project_root = os.path.abspath(os.path.join(script_dir, ".."))
+    pre_dir = os.path.join(project_root, "preprocessed_unified")
+    out_dir = os.path.join(project_root, "submissions/baseline")
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Load preprocessed data
+    cov = np.load(os.path.join(pre_dir, "covtype_preprocessed.npz"), allow_pickle=True)
+    hel = np.load(os.path.join(pre_dir, "heloc_preprocessed.npz"), allow_pickle=True)
+    hig = np.load(os.path.join(pre_dir, "higgs_preprocessed.npz"), allow_pickle=True)
+
+    X_cov_all, y_cov_all, X_cov_test = cov["X_train"], cov["y_train"], cov["X_test"]
+    X_hel_all, y_hel_all, X_hel_test = hel["X_train"], hel["y_train"], hel["X_test"]
+    X_hig_all, y_hig_all, X_hig_test = hig["X_train"], hig["y_train"], hig["X_test"]
+
+
+    # Local validation splits
+    seed = 10
+    (X_cov_tr_all, y_cov_tr_all), (X_cov_val, y_cov_val) = train_val_split(X_cov_all, y_cov_all, val_frac=0.1, seed=seed, stratify=True)
+    (X_hel_tr, y_hel_tr), (X_hel_val, y_hel_val) = train_val_split(X_hel_all, y_hel_all, val_frac=0.1, seed=seed, stratify=True)
+    (X_hig_tr_all, y_hig_tr_all), (X_hig_val, y_hig_val) = train_val_split(X_hig_all, y_hig_all, val_frac=0.1, seed=seed, stratify=True)
+
+    # Subsampling choices
+    COV_N = 12000
+    HIG_N = 10000
+
+    X_cov_fit, y_cov_fit = stratified_subsample(X_cov_tr_all, y_cov_tr_all, COV_N, seed=seed)
+    X_hig_fit, y_hig_fit = stratified_subsample(X_hig_tr_all, y_hig_tr_all, HIG_N, seed=seed)
+
+    # Train and predict
+
+    metrics_out = {"seed": seed}
+
+    # CoverType
+    print(f"\n▶ CoverType: train_sub={len(y_cov_fit)} features={X_cov_fit.shape[1]} test={X_cov_test.shape[0]}")
+    clf_cov = TabPFNClassifier(device="cuda")
+    fit_with_heartbeat(clf_cov, X_cov_fit, y_cov_fit, "CoverType")
+
+    # Validation metrics
+    print("▶ Eval CoverType val (metrics)")
+    y_cov_val_pred = predict_in_batches(clf_cov, X_cov_val, batch_size=4096, label="CoverType val predict")
+    cov_m, cov_cm = metrics_multiclass(y_cov_val.astype(int), y_cov_val_pred.astype(int), n_classes=7)
+    metrics_out["covtype"] = cov_m
+    pd.DataFrame(cov_cm).to_csv(os.path.join(out_dir, "baseline_covtype_confusion.csv"), index=False)
+
+    # Test predictions
+    with TimedBlock("Predict CoverType test"):
+        pred_cov = predict_in_batches(clf_cov, X_cov_test, batch_size=4096, label="CoverType test predict")
+    pred_cov_submit = pred_cov + 1  # back to 1..7
+
+    # HELOC
+    print(f"\n▶ HELOC: train={len(y_hel_tr)} features={X_hel_tr.shape[1]} test={X_hel_test.shape[0]}")
+    clf_hel = TabPFNClassifier(device="cuda")
+    fit_with_heartbeat(clf_hel, X_hel_tr, y_hel_tr, "HELOC")
+
+    # Validation metrics (HELOC)
+    print("▶ Eval HELOC val (metrics)")
+    y_hel_val_pred = predict_in_batches(clf_hel, X_hel_val, batch_size=4096, label="HELOC val predict")
+    # probabilities for AUC
+    hel_proba = predict_proba_in_batches(clf_hel, X_hel_val, batch_size=4096, label="HELOC val predict_proba")
+    if hel_proba.ndim == 2 and hel_proba.shape[1] >= 2:
+        hel_prob_pos = hel_proba[:, 1]
+    else:
+        hel_prob_pos = hel_proba.reshape(-1)
+    hel_m = metrics_binary(y_hel_val.astype(int), y_hel_val_pred.astype(int), prob_pos=hel_prob_pos)
+    metrics_out["heloc"] = hel_m
+
+    # Test predictions
+    with TimedBlock("Predict HELOC test"):
+        pred_hel_submit = predict_in_batches(clf_hel, X_hel_test, batch_size=4096, label="HELOC test predict")
+
+    # HIGGS
+    print(f"\n▶ HIGGS: train_sub={len(y_hig_fit)} features={X_hig_fit.shape[1]} test={X_hig_test.shape[0]}")
+    clf_hig = TabPFNClassifier(device="cuda")
+    fit_with_heartbeat(clf_hig, X_hig_fit, y_hig_fit, "HIGGS")
+
+    # Validation metrics
+    print("▶ Eval HIGGS val (metrics)")
+    y_hig_val_pred = predict_in_batches(clf_hig, X_hig_val, batch_size=2048, label="HIGGS val predict")
+    hig_proba = predict_proba_in_batches(clf_hig, X_hig_val, batch_size=2048, label="HIGGS val predict_proba")
+    if hig_proba.ndim == 2 and hig_proba.shape[1] >= 2:
+        hig_prob_pos = hig_proba[:, 1]
+    else:
+        hig_prob_pos = hig_proba.reshape(-1)
+    hig_m = metrics_binary(y_hig_val.astype(int), y_hig_val_pred.astype(int), prob_pos=hig_prob_pos)
+    metrics_out["higgs"] = hig_m
+
+    # Test predictions
+    with TimedBlock("Predict HIGGS test"):
+        pred_hig_submit = predict_in_batches(clf_hig, X_hig_test, batch_size=2048, label="HIGGS test predict")
+
+    # Save validation metrics
+    avg_bal_acc = float(np.mean([
+        metrics_out["covtype"]["balanced_acc"],
+        metrics_out["heloc"]["balanced_acc"],
+        metrics_out["higgs"]["balanced_acc"],
+    ]))
+    metrics_out["avg_bal_acc"] = avg_bal_acc
+
+    metrics_json_path = os.path.join(out_dir, "baseline_val_metrics.json")
+    with open(metrics_json_path, "w", encoding="utf-8") as f:
+        json.dump(metrics_out, f, indent=2)
+
+    flat_row = {
+        "seed": seed,
+        "cov_acc": metrics_out["covtype"]["acc"],
+        "cov_bal_acc": metrics_out["covtype"]["balanced_acc"],
+        "cov_macro_f1": metrics_out["covtype"]["macro_f1"],
+        "hel_acc": metrics_out["heloc"]["acc"],
+        "hel_bal_acc": metrics_out["heloc"]["balanced_acc"],
+        "hel_f1": metrics_out["heloc"]["f1"],
+        "hel_auc": metrics_out["heloc"]["auc"],
+        "hig_acc": metrics_out["higgs"]["acc"],
+        "hig_bal_acc": metrics_out["higgs"]["balanced_acc"],
+        "hig_f1": metrics_out["higgs"]["f1"],
+        "hig_auc": metrics_out["higgs"]["auc"],
+        "avg_bal_acc": avg_bal_acc,
+    }
+    metrics_csv_path = os.path.join(out_dir, "baseline_val_metrics.csv")
+    pd.DataFrame([flat_row]).to_csv(metrics_csv_path, index=False)
+
+    print("\n📊 Baseline validation metrics saved:")
+    print(" -", metrics_json_path)
+    print(" -", metrics_csv_path)
+    print(" -", os.path.join(out_dir, "baseline_covtype_confusion.csv"))
+
+    # Build per-dataset submission files
+    cov_ids = make_ids(1, len(pred_cov_submit))
+    hel_ids = make_ids(3501, len(pred_hel_submit))
+    hig_ids = make_ids(4547, len(pred_hig_submit))
+
+    cov_df = pd.DataFrame({"ID": cov_ids, "Prediction": pred_cov_submit})
+    hel_df = pd.DataFrame({"ID": hel_ids, "Prediction": pred_hel_submit})
+    hig_df = pd.DataFrame({"ID": hig_ids, "Prediction": pred_hig_submit})
+
+    cov_path = os.path.join(out_dir, "covtype_predictions.csv")
+    hel_path = os.path.join(out_dir, "heloc_predictions.csv")
+    hig_path = os.path.join(out_dir, "higgs_predictions.csv")
+    combined_path = os.path.join(out_dir, "baseline_submission.csv")
+
+    combined = pd.concat([cov_df, hel_df, hig_df], axis=0, ignore_index=True)
+
+    if combined["ID"].isna().any() or combined["Prediction"].isna().any():
+        raise ValueError("NaNs found in combined submission!")
+
+    with TimedBlock("Write CSV files"):
+        cov_df.to_csv(cov_path, index=False)
+        hel_df.to_csv(hel_path, index=False)
+        hig_df.to_csv(hig_path, index=False)
+        combined.to_csv(combined_path, index=False)
+
+    print("\n✅ Done.")
+    print("Saved:")
+    print(" -", cov_path)
+    print(" -", hel_path)
+    print(" -", hig_path)
+    print(" -", combined_path)
+    print("Upload baseline_submission.csv to Kaggle.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,43 @@
+{
+  "covtype": {
+    "X_train_shape": [
+      58101,
+      54
+    ],
+    "X_test_shape": [
+      3500,
+      54
+    ],
+    "n_cont": 10,
+    "n_binary": 44,
+    "label_space": "7-class (stored as 0..6 for models; raw saved too)"
+  },
+  "heloc": {
+    "X_train_shape": [
+      9413,
+      46
+    ],
+    "X_test_shape": [
+      1046,
+      46
+    ],
+    "n_features_before_indicators": 23,
+    "missing_indicators": true,
+    "label_space": "binary (Good=1, Bad=0)"
+  },
+  "higgs": {
+    "X_train_shape": [
+      175000,
+      60
+    ],
+    "X_test_shape": [
+      75000,
+      60
+    ],
+    "n_features_before_indicators": 30,
+    "missing_indicators": true,
+    "id_col": "EventId",
+    "weight_col": "Weight",
+    "label_space": "binary (signal=1, background=0)"
+  }
+}
